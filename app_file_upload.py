@@ -76,6 +76,61 @@ st.markdown(
     .st-key-messages [data-testid="stHtml"] {
         display: none;
     }
+    /* 聊天气泡：用户靠右，回答靠左，宽度随内容收拢 */
+    .st-key-messages [data-testid="stChatMessage"] {
+        width: fit-content;
+        max-width: 75%;
+        background: transparent;
+        gap: 0.45rem;
+        padding: 0.2rem 0.15rem;
+    }
+    .st-key-messages [data-testid="stChatMessageContent"] {
+        background: transparent !important;
+        padding: 0 !important;
+        overflow: visible !important;
+    }
+    /* 底色画在文字容器上，外层高度会被 Streamlit 收短，文字会漏出底色 */
+    .st-key-messages [data-testid="stMarkdownContainer"] {
+        border-radius: 1rem;
+        padding: 0.65rem 0.9rem 0.75rem;
+        box-sizing: border-box;
+    }
+    .st-key-messages [data-testid="stMarkdownContainer"] p:last-child {
+        margin-bottom: 0;
+    }
+    .st-key-messages [data-testid="stChatMessage"]:has([data-testid="stChatMessageAvatarUser"]) {
+        margin-left: auto;
+        flex-direction: row-reverse;
+    }
+    .st-key-messages [data-testid="stChatMessage"]:has([data-testid="stChatMessageAvatarUser"]) [data-testid="stMarkdownContainer"] {
+        background: light-dark(#1d4ed8, #3b82f6);
+        color: #f8fafc;
+        border-bottom-right-radius: 0.28rem;
+    }
+    .st-key-messages [data-testid="stChatMessage"]:has([data-testid="stChatMessageAvatarAssistant"]) {
+        margin-right: auto;
+    }
+    .st-key-messages [data-testid="stChatMessage"]:has([data-testid="stChatMessageAvatarAssistant"]) [data-testid="stMarkdownContainer"] {
+        background: light-dark(#ffffff, #1c1f26);
+        color: light-dark(#1c1917, #f5f5f4);
+        border: 1px solid light-dark(#e7e5e4, #2e333d);
+        border-bottom-left-radius: 0.28rem;
+    }
+    /* 左栏和对话区拉开，历史按钮文字靠左 */
+    .st-key-left_pane {
+        border-right: 1px solid light-dark(#e7e5e4, #2e333d);
+        padding-right: 0.85rem;
+    }
+    .st-key-chat_pane {
+        padding-left: 0.35rem;
+    }
+    .st-key-history [data-testid="stButton"] button {
+        justify-content: flex-start;
+        text-align: left;
+    }
+    .st-key-messages {
+        padding: 0.35rem 0.2rem 0.8rem;
+    }
     .st-key-upload {
         gap: 0.25rem !important;
         padding: 0.45rem 0.6rem 0.35rem !important;
@@ -130,7 +185,7 @@ def get_knowledge_service():
     返回:
         KnowledgeBaseService: 负责把本地 txt 解析并写入向量库。
     """
-    from konwledge import KnowledgeBaseService, sync_index
+    from knowledge import KnowledgeBaseService, sync_index
 
     # 切块或向量模型配置变了会清掉旧索引，必须在服务创建前做完
     sync_index()
@@ -594,7 +649,7 @@ current = _current()
 with right:
     with st.container(key="chat_pane"):
         st.markdown("### 知识库助手")
-        st.caption("资料里有答案就按资料回答，没有就用模型自己的知识。历史对话只显示在左侧，模型每次只看当前这句话。")
+        st.caption("有资料就按资料回答。浅色和暗色在右上角菜单里切换。")
         # 消息容器先建出来，内容放在下面的 with message_box 里画
         message_box = st.container(key="messages")
         # 输入框放在消息区后面，样式把它固定在右侧底部
@@ -623,7 +678,8 @@ with message_box:
         with st.chat_message("assistant"):
             with st.spinner("正在检索并回答"):
                 # 只把当前这句交给模型，不附带更早的 messages
-                answer = get_rag_service().ask(prompt)
+                history=current["messages"][:-1]
+                answer = get_rag_service().ask(prompt,history)
             st.markdown(answer)
         current["messages"].append({"role": "assistant", "content": answer})
         # 刚聊过的这段挪到历史列表最前

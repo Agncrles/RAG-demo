@@ -56,6 +56,7 @@ def current_index_settings():
         "chunk_overlap": str(config.chunk_overlap),
         "separators": json.dumps(config.separators, ensure_ascii=False),
         "embedding_model": config.embedding_model_name,
+        "embedding_dimensions": str(config.embedding_dimensions),
         "hnsw_space": config.chroma_space,
     }
 

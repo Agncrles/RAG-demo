@@ -1,35 +1,56 @@
 '''
 向量检索与重排序。
-先按相似度从 Chroma 取出候选片段，再用本地重排序模型留下最相关的几段。
+先按相似度从 Chroma 取出候选片段，再交给硅基流动的重排序模型留下最相关的几段。
 分数低于配置门槛的片段直接丢掉，供问答使用。
 '''
+import json
+import urllib.error
+import urllib.request
+
 from langchain_core.documents import Document
 from langchain_core.runnables import RunnableLambda
-from langchain_ollama import OllamaEmbeddings
-
 import config_data as config
-from konwledge import connect_db, get_collection
-from sentence_transformers import CrossEncoder
+from knowledge import connect_db, get_collection
 
 class VectorStores(object):
     def __init__(self, embedding):
         self.embedding = embedding
-        self.reranker = CrossEncoder(
-            config.rerank_model_path,
-            local_files_only=True,
-        )
         conn = connect_db()
         conn.close()
         get_collection()
 
-    def rerank(self,query,docs,k):
-        if not docs:    #如果文档为空，则返回空列表
-            return []
-        pairs=[(query,doc.page_content) for doc in docs]   #把查询问题和文档内容打包成pairs
-        scores=self.reranker.predict(pairs)   #对pairs进行重排序
-        ranked=sorted(zip(docs,scores),key=lambda item:float(item[1]),reverse=True)   #把文档和得分打包成ranked
-        kept=[doc for doc,score in ranked if float(score) >= config.rerank_score_min]
-        return kept[:k]   #丢掉低分片段后，返回前k个文档
+    def rerank(self, query, docs, k):
+        if not docs:        #召回的文档为空，返回空列表
+            return []       #返回空列表，不进行重排序
+        payload = {       #构造重排序的请求数据
+            "model": config.rerank_model_name,
+            "query": query,
+            "documents": [doc.page_content for doc in docs],
+        }
+        body = json.dumps(payload).encode("utf-8")    #将请求数据转换为JSON格式
+        request = urllib.request.Request(
+            config.siliconflow_base_url.rstrip("/") + "/rerank",
+            data=body,
+            headers={
+                "Authorization": "Bearer " + config.siliconflow_api_key,
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=60) as response:
+                data = json.load(response)
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace")
+            raise RuntimeError(f"硅基流动重排序失败：HTTP {exc.code} {detail}") from exc
+        ranked = []
+        for item in data.get("results", []):
+            score = float(item["relevance_score"])
+            if score < config.rerank_score_min:
+                continue
+            ranked.append((docs[item["index"]], score))
+        ranked.sort(key=lambda item: item[1], reverse=True)
+        return [doc for doc, _score in ranked[:k]]  #返回重排序后的文档列表
 
     def similarity_search(self, query, k):
         query_vector = self.embedding.embed_query(query)#把用户问题转换为向量
@@ -51,14 +72,13 @@ class VectorStores(object):
 
     def get_retriever(self):
         def retrieve(query):
-            candidates=self.similarity_search(query,config.retrieve_k)
-            return self.rerank(query,candidates,config.rerank_k)
+            candidates=self.similarity_search(query,config.retrieve_k)#相似度检索
+            return self.rerank(query,candidates,config.rerank_k)#重排序
         return RunnableLambda(retrieve)
 
 
 if __name__ == "__main__":
-    embedding = OllamaEmbeddings(model="qwen3-embedding:0.6b")
-    vector_stores = VectorStores(embedding)
+    vector_stores = VectorStores(config.embedding_function)
     retriever = vector_stores.get_retriever()
     question = "我的体重180斤，尺码推荐？"
     docs = retriever.invoke(question)

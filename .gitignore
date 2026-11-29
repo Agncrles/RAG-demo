@@ -4,4 +4,5 @@ chroma_db/
 models/
 knowledge.db
 .idea/
+.env
 
