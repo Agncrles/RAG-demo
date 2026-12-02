@@ -186,8 +186,8 @@ RAG案例/
 ├── vector_stores.py        # 向量检索与重排序，只读 Chroma，不解析文件，也不调用视觉模型。
 ├── rag.py                  # 问答编排，负责改写问题、检索、决定用哪个模型回答，以及在答案末尾附上文件名。
 ├── app_file_upload.py      # Streamlit 聊天页，只负责界面、上传和历史，解析与回答都调用别的模块。
-├── 一键启动.bat            # 双击后检查 Python、安装依赖并打开网页。
-├── requirements.txt        # 一键启动时安装的依赖版本。
+├── boot.bat                # 双击后检查 Python、安装依赖并打开网页。
+├── requirements.txt        # boot.bat 安装依赖时使用的版本。
 ├── .env.example            # 密钥模板，复制成 .env 后填写。
 ├── .streamlit/config.toml  # 浅色和暗色主题。
 ├── data/                   # 18 个中文 txt，以及 11 份 RAG 论文 PDF。
@@ -222,11 +222,11 @@ QIANFAN_ACCESS_TOKEN=bce-v3/你的千帆密钥
 pip install -r requirements.txt
 ```
 
-### 3. 一键启动
+### 3. boot.bat
 
 把整个 `RAG案例` 文件夹拷到另一台 Windows 电脑。那台电脑需要已安装 Python 3.11 或更高版本，并勾选 Add python.exe to PATH。`.env` 要一起拷走。已有向量库在上一级的 `rag_chroma`，想保留检索结果就把这个文件夹也拷走；若新位置的路径里有中文，向量库会自动改放到 `C:\rag_case_chroma`，需要把原来的 `rag_chroma` 内容放进去。
 
-双击 `一键启动.bat`。第一次会在文件夹里创建 `.venv` 并按 `requirements.txt` 安装依赖，然后打开 http://localhost:8501。本机如果已经有 `E:\anaconda\envs\langgraph`，会直接用它，不再装一套。
+双击 `boot.bat`。第一次会在文件夹里创建 `.venv` 并按 `requirements.txt` 安装依赖，然后打开 http://localhost:8501。本机如果已经有 `E:\anaconda\envs\langgraph`，会直接用它，不再装一套。
 
 MinerU 仍在 `G:\MinerU`。没有它时，已经入库的资料可以提问；新的 PDF 和 DOCX 解析会失败。
 
