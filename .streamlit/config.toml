@@ -1,3 +1,4 @@
+# 设置网页的浅色和暗色主题。
 [theme]
 font = "'Noto Sans SC':https://fonts.googleapis.com/css2?family=Noto+Sans+SC:wght@400;500;600;700&display=swap"
 baseFontSize = 16
