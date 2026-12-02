@@ -1,6 +1,9 @@
 __pycache__/
 *.pyc
+.venv/
 chroma_db/
+data/assets/
+*.content_list.json
 models/
 knowledge.db
 .idea/
