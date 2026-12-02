@@ -1,6 +1,21 @@
 '''
-知识库入库。
-把文本切成片段并向量化后写入 Chroma，同时用 SQLite 记录文件指纹；索引配置变化时会清空旧向量再重新入库。
+知识库入库。把解析和说明之后的 content_list 切成片段、变成向量，写入 Chroma 和 SQLite。
+
+upload_by_file 的顺序是：parsers.parse_file、modalities.describe_blocks、
+save_content_list、upload_blocks。旁边已有 content_list 时直接复用，不再跑 MinerU。
+upload_by_str 只把一段纯文本包成一个 text 块再入库。
+chunks_from_blocks 用 embed_text 得到待嵌入字符串。type 为 text 的块按 config 的
+300 字、重叠 40 再切；表格、公式、图片整块保留。每段带上 page_idx、block_type 和 img_path。
+没有可嵌入文字的块在这里丢掉。
+
+upload_blocks 把 content_list 的 JSON 做 MD5，和 documents 表里的 content_md5 比较。
+相同则返回「已存在」。不同则调用 config.embedding_function.embed_documents，
+模型是 Qwen3-Embedding-4B，然后写入 Chroma。metadata 含 source、时间、操作者、
+block_type、page_idx、img_path。同一文件先按 source 删掉旧片段再写入。
+
+sync_index 比较切块长度、重叠、分隔符、嵌入模型和距离度量。配置变了或向量库不存在时，
+删除 Chroma collection 和 documents 登记，避免新旧向量混在一起。
+命令行 python knowledge.py 会扫描 data/ 下的 txt、pdf、docx 并逐个入库。
 '''
 import hashlib
 import json
@@ -12,6 +27,8 @@ import chromadb
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 
 import config_data as config
+from modalities import describe_blocks
+from parsers import content_list_path, embed_text, load_content_list, parse_file, save_content_list
 import itertools
 import sys
 import threading
@@ -114,45 +131,90 @@ class KnowledgeBaseService(object):
         conn = connect_db()   #连接数据库
         conn.close()   #关闭数据库连接
 
-    def upload_by_str(self, data, filename):   #上传文本
-        md5_hex = get_string_md5(data)   #获取文本的md5值，写入数据库，用于校验文件
+    def upload_by_str(self, data, filename):   #纯文本走和文件一样的入库
+        text = data.strip()
+        blocks = [{"type": "text", "text": text, "page_idx": 0}] if text else []
+        return self.upload_blocks(blocks, filename)
+
+    def upload_by_file(self, file_path):
+        if os.path.isfile(content_list_path(file_path)):
+            blocks = load_content_list(file_path)   #已经解析过的文件直接复用，不再跑 MinerU
+        else:
+            blocks = parse_file(file_path)   #txt / pdf / docx 都变成 content_list
+            blocks = describe_blocks(blocks)   #图片、表格、公式补上可检索的说明
+            save_content_list(file_path, blocks)   #原样留下，后面多模态索引还用这份
+        filename = os.path.basename(file_path)
+        return self.upload_blocks(blocks, filename)
+
+    def chunks_from_blocks(self, blocks):
+        """正文才按 chunk_size 切开。表格、公式、带图注的图片各自保留一整块。"""
+        pieces = []
+        for block in blocks:
+            text = embed_text(block).strip()
+            if not text:
+                continue
+            page_idx = int(block.get("page_idx") or 0)
+            block_type = block.get("type") or "text"
+            img_path = block.get("img_path") or ""
+            if block_type == "text":
+                for chunk in self.spliter.split_text(text):
+                    chunk = chunk.strip()
+                    if chunk:
+                        pieces.append({
+                            "text": chunk,
+                            "type": "text",
+                            "page_idx": page_idx,
+                            "img_path": img_path,
+                        })
+            else:
+                pieces.append({
+                    "text": text,
+                    "type": block_type,
+                    "page_idx": page_idx,
+                    "img_path": img_path,
+                })
+        return pieces
+
+    def upload_blocks(self, blocks, filename):
+        payload = json.dumps(blocks, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        md5_hex = get_string_md5(payload)   #指纹按 content_list 算，不按展平后的纯文本
         conn = connect_db()
         try:
             row = conn.execute(
                 "SELECT content_md5 FROM documents WHERE source = ?",
-                (filename,),   #查询数据库中是否存在该文件
-            ).fetchone()   #获取查询结果
+                (filename,),
+            ).fetchone()
             if row and row["content_md5"] == md5_hex:
-                return "[已存在]"   #如果文件存在，则返回已存在
+                return "[已存在]"
 
-            knowledge_chunks = [   #分割文本
-                chunk.strip()
-                for chunk in self.spliter.split_text(data)
-                if chunk.strip()   #如果文本不为空，则分割
-            ]
-            if not knowledge_chunks:
-                return "[成功] 0段"   #如果文本为空，则返回成功，0段
+            pieces = self.chunks_from_blocks(blocks)
+            if not pieces:
+                return "[成功] 0段"
 
-            vectors = config.embedding_function.embed_documents(knowledge_chunks)   #把分割好的chunk进行向量化
-            create_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")   #获取当前时间，会一并写入数据库
-            operator = "admin"   #操作人，写入数据库
+            documents = [piece["text"] for piece in pieces]
+            vectors = config.embedding_function.embed_documents(documents)
+            create_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            operator = "admin"
             collection = get_collection()
-            collection.delete(where={"source": filename})   #删掉这个文件在索引里的旧片段
+            collection.delete(where={"source": filename})
             collection.add(
-                ids=[f"{filename}-{i}" for i in range(len(knowledge_chunks))],
-                documents=knowledge_chunks,
+                ids=[f"{filename}-{i}" for i in range(len(pieces))],
+                documents=documents,
                 embeddings=vectors,
                 metadatas=[
                     {
                         "source": filename,
                         "create_time": create_time,
                         "operator": operator,
+                        "block_type": piece["type"],
+                        "page_idx": piece["page_idx"],
+                        "img_path": piece.get("img_path") or "",
                     }
-                    for _ in knowledge_chunks
+                    for piece in pieces
                 ],
             )
             with conn:
-                conn.execute(    #执行sql语句，插入数据到documents表
+                conn.execute(
                     """
                     INSERT INTO documents (
                         source, content_md5, chunk_count, create_time, operator
@@ -164,17 +226,11 @@ class KnowledgeBaseService(object):
                         create_time = excluded.create_time,
                         operator = excluded.operator
                     """,
-                    (filename, md5_hex, len(knowledge_chunks), create_time, operator),
+                    (filename, md5_hex, len(pieces), create_time, operator),
                 )
-            return f"[成功] {len(knowledge_chunks)}段"
+            return f"[成功] {len(pieces)}段"
         finally:
             conn.close()
-
-    def upload_by_file(self, file_path):        #上传文件
-        with open(file_path, "r", encoding="utf-8") as f:   #以读取模式打开文件，编码方式为utf-8
-            data = f.read()
-        filename = os.path.basename(file_path)   #获取文件名
-        return self.upload_by_str(data, filename)   #把解析好的文件名和内容交给upload_by_str函数处理
 
 def _spin(stop_event, label):   #定义一个旋转动画函数，label是前面的文字，用来显示进度
     frames = itertools.cycle("|/-\\")    #循环动画，|/-\\四个符号循环显示
@@ -190,9 +246,11 @@ if __name__ == "__main__":
     sync_index()
     knowledge_base_service = KnowledgeBaseService()
     data_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
+    allowed = {".txt", ".pdf", ".docx"}
     names = [
         name for name in sorted(os.listdir(data_dir))
         if os.path.isfile(os.path.join(data_dir, name))
+        and os.path.splitext(name)[1].lower() in allowed
     ]
     total = len(names)
     for index, name in enumerate(names, start=1):
@@ -203,6 +261,8 @@ if __name__ == "__main__":
         worker.start()
         try:
             result = knowledge_base_service.upload_by_file(file_path)
+        except Exception as exc:
+            result = f"[失败] {exc}"
         finally:
             stop_event.set()
             worker.join()
