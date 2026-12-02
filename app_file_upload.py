@@ -1,8 +1,14 @@
 '''
-基于 Streamlit 的知识库聊天页。
-左侧列出历史对话，并可新开一段；上传放在左下角。
-历史对话写入本地数据库，关掉页面后下次打开还在。
-右侧只显示当前对话。每次提问仍单独检索，模型看不到更早的内容。
+Streamlit 聊天页。只负责界面、上传和历史，解析与回答都调用别的模块。
+
+左侧是历史对话，可新建、切换和右键删除，记录在 knowledge.db 的 conversations 表。
+左下角上传 txt、pdf、docx。save_and_index 把文件按原始字节存进 data/，
+再调用 KnowledgeBaseService.upload_by_file，从而走 MinerU、说明、切块和向量化。
+右侧是当前对话。提问时把本轮之前的消息交给 RagService.ask，由那里检索并选择模型。
+页面不把更早的对话自动塞进模型，多轮追问的改写发生在 rag._rewrite。
+
+RagService 和 KnowledgeBaseService 用缓存留在进程里。改过 rag.py、knowledge.py
+或 config_data.py 后要重启 streamlit run，否则页面仍用旧对象。
 '''
 import json
 import os
@@ -128,6 +134,34 @@ st.markdown(
         justify-content: flex-start;
         text-align: left;
     }
+    /* 删除按钮和注入脚本只给右键菜单用，不占历史列表的位置 */
+    .st-key-history [class*="st-key-del-"],
+    .st-key-history [data-testid="stHtml"] {
+        display: none !important;
+    }
+    #hist-menu {
+        position: fixed;
+        z-index: 100000;
+        min-width: 6.5rem;
+        padding: 0.25rem;
+        border-radius: 0.55rem;
+        background: light-dark(#ffffff, #1c1f26);
+        border: 1px solid light-dark(#e7e5e4, #2e333d);
+        box-shadow: 0 8px 24px rgb(0 0 0 / 0.16);
+    }
+    #hist-menu button {
+        width: 100%;
+        text-align: left;
+        border: 0;
+        background: transparent;
+        color: light-dark(#b91c1c, #fca5a5);
+        padding: 0.4rem 0.65rem;
+        border-radius: 0.4rem;
+        cursor: pointer;
+    }
+    #hist-menu button:hover {
+        background: light-dark(#fef2f2, #3f1d1d);
+    }
     .st-key-messages {
         padding: 0.35rem 0.2rem 0.8rem;
     }
@@ -183,7 +217,7 @@ def get_knowledge_service():
     避免新旧索引混在一起。之后的上传、切块、写入 Chroma 都走这个对象。
 
     返回:
-        KnowledgeBaseService: 负责把本地 txt 解析并写入向量库。
+        KnowledgeBaseService: 负责把本地 txt、pdf、docx 解析并写入向量库。
     """
     from knowledge import KnowledgeBaseService, sync_index
 
@@ -225,10 +259,10 @@ def list_documents():
 
 
 def save_and_index(uploaded_file, knowledge_service):
-    """把浏览器里选中的一个 txt 存到 data 目录，并交给知识库服务建索引。
+    """把浏览器里选中的一个文件存到 data 目录，并交给知识库服务建索引。
 
-    只保留文件名，丢掉上传路径，避免把本机目录写进库。文件按原始字节写入，
-    编码检查放在调用方：不是 UTF-8 时 upload_by_file 会抛 UnicodeDecodeError。
+    只保留文件名，丢掉上传路径，避免把本机目录写进库。文件按原始字节写入。
+    txt 不是 UTF-8 时 upload_by_file 会抛 UnicodeDecodeError。pdf 和 docx 在解析器里拆块。
     内容与已入库文件相同时，知识库服务返回「[已存在]」，不会重复切块。
 
     参数:
@@ -241,7 +275,7 @@ def save_and_index(uploaded_file, knowledge_service):
     # 丢掉客户端路径，只留文件名，避免写出 data 目录
     file_name = os.path.basename(uploaded_file.name)
     save_path = os.path.join(data_dir, file_name)
-    # 按原始字节保存，是不是 UTF-8 交给 upload_by_file 判断
+    # 按原始字节保存。txt 的编码、pdf 和 docx 的拆块都交给 upload_by_file
     with open(save_path, "wb") as f:
         f.write(uploaded_file.getvalue())
     # 内容没变时返回「[已存在]」，不会重复切块
@@ -485,6 +519,36 @@ def _start_new():
     _save_current_id(conv["id"])
 
 
+def _delete_conversation(conv_id):
+    """删掉一段历史对话，内存和 conversations 表一起去掉。
+
+    删的是当前正在看的那一段时，改看列表里剩下的第一段。
+    一段都不剩时新开一段空白对话并落库，避免左侧没有可切换的项。
+    chat_state 里的 current_id 若还指向已删的 id，改成新的当前项。
+
+    参数:
+        conv_id: conversations.id。
+    """
+    conversations = st.session_state.conversations
+    st.session_state.conversations = [
+        conv for conv in conversations if conv["id"] != conv_id
+    ]
+    conn = _chat_db()
+    try:
+        conn.execute("DELETE FROM conversations WHERE id = ?", (conv_id,))
+        conn.commit()
+    finally:
+        conn.close()
+    if st.session_state.conversations and st.session_state.current_id != conv_id:
+        return
+    if not st.session_state.conversations:
+        conv = _blank_conversation()
+        st.session_state.conversations.append(conv)
+        _save_conversation(conv)
+    st.session_state.current_id = st.session_state.conversations[0]["id"]
+    _save_current_id(st.session_state.current_id)
+
+
 def _promote(conv):
     """把刚更新过的对话挪到内存列表最前面，和数据库按更新时间倒序一致。
 
@@ -513,6 +577,55 @@ def _render_messages(messages):
         # role 为 user 或 assistant，决定气泡在右还是在左
         with st.chat_message(message["role"]):
             st.markdown(message["content"])
+
+
+def _install_history_menu():
+    """在历史按钮上挂右键菜单。点「删除」会点中对应的隐藏按钮，从而走数据库删除。"""
+    st.html(
+        """
+        <script>
+        (() => {
+          if (window.__histMenuInstalled) return;
+          window.__histMenuInstalled = true;
+          const menu = document.createElement("div");
+          menu.id = "hist-menu";
+          menu.hidden = true;
+          const item = document.createElement("button");
+          item.type = "button";
+          item.textContent = "删除";
+          menu.appendChild(item);
+          document.body.appendChild(menu);
+          let targetId = "";
+          const hide = () => { menu.hidden = true; };
+          document.addEventListener("click", hide);
+          document.addEventListener("keydown", (event) => {
+            if (event.key === "Escape") hide();
+          });
+          document.addEventListener("scroll", hide, true);
+          document.addEventListener("contextmenu", (event) => {
+            const button = event.target.closest?.('[data-testid="stButton"]');
+            const history = button && button.closest(".st-key-history");
+            const keyed = history && button.closest('[class*="st-key-conv-"]');
+            if (!keyed) return;
+            event.preventDefault();
+            const cls = [...keyed.classList].find((name) => name.startsWith("st-key-conv-"));
+            targetId = cls.slice("st-key-conv-".length);
+            menu.hidden = false;
+            menu.style.left = event.clientX + "px";
+            menu.style.top = event.clientY + "px";
+          });
+          item.addEventListener("click", (event) => {
+            event.stopPropagation();
+            hide();
+            const del = document.querySelector(".st-key-del-" + CSS.escape(targetId) + " button");
+            if (del) del.click();
+          });
+        })();
+        </script>
+        """,
+        width="content",
+        unsafe_allow_javascript=True,
+    )
 
 
 def _install_chat_pin():
@@ -588,7 +701,7 @@ with left:
             _start_new()
         st.caption("历史对话")
         with st.container(key="history"):
-            for conv in st.session_state.conversations:
+            for conv in list(st.session_state.conversations):
                 selected = conv["id"] == st.session_state.current_id
                 if st.button(
                     conv["title"],
@@ -600,12 +713,15 @@ with left:
                     st.session_state.current_id = conv["id"]
                     # 选中项写入库，刷新后还停在这一段
                     _save_current_id(conv["id"])
+                if st.button("删除", key=f"del-{conv['id']}"):
+                    _delete_conversation(conv["id"])
+                    st.rerun()
         with st.container(key="upload", border=True):
             file_col, action_col = st.columns([1, 1], gap="small", vertical_alignment="center")
             with file_col:
                 uploaded_files = st.file_uploader(
-                    "上传 txt",
-                    type=["txt"],
+                    "上传 txt、pdf 或 docx",
+                    type=["txt", "pdf", "docx"],
                     accept_multiple_files=True,
                     # 标签收起，上传区只留一个按钮，避免左下角被拖拽框撑高
                     label_visibility="collapsed",
@@ -614,7 +730,7 @@ with left:
                 index_clicked = st.button("解析并入库", width="stretch")
             if index_clicked:
                 if not uploaded_files:
-                    st.warning("请先选择 txt 文件")
+                    st.warning("请先选择 txt、pdf 或 docx 文件")
                 else:
                     # 重排序和向量模型只在真正入库时加载
                     knowledge_service = get_knowledge_service()
@@ -630,6 +746,9 @@ with left:
                                 continue
                             except OSError as exc:
                                 st.error(f"{uploaded_file.name} 保存失败：{exc}")
+                                continue
+                            except Exception as exc:
+                                st.error(f"{uploaded_file.name} 解析失败：{exc}")
                                 continue
                         if result == "[已存在]":
                             st.info(f"{file_name}：内容没变，沿用已有索引")
@@ -654,8 +773,9 @@ with right:
         message_box = st.container(key="messages")
         # 输入框放在消息区后面，样式把它固定在右侧底部
         prompt = st.chat_input("输入问题，例如：手冲咖啡水温怎么控制？")
-        # 每次重跑都注入贴底脚本；脚本内部会保证定时器只装一次
+        # 每次重跑都注入贴底脚本和历史右键菜单；脚本内部会保证只装一次
         _install_chat_pin()
+        _install_history_menu()
 
 with message_box:
     # 还没消息、这一轮也没输入时，给一句空状态提示
