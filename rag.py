@@ -1,13 +1,25 @@
 '''
-RAG 问答入口。
-根据问题从向量库取出相关片段，填进提示词后交给对话模型回答。
-资料里有答案时在末尾附上参考资料。
-没有对应资料时先用千帆搜索网页，再用对话模型根据摘要回答；搜索也没有结果时才用模型自己的知识。
+问答编排。负责改写问题、检索、决定用哪个模型回答，以及在答案末尾附上文件名。
+
+ask 先用 _rewrite 处理追问。当前问题里没有代词或省略时保持原句，避免换话题后仍去检索上一轮。
+再用 VectorStores 取出最多 3 段 Document。
+一段都没有时，_web_search 调用千帆；有网页摘要走 web_prompt，没有则走 direct_prompt。
+有片段时，_image_paths 从 metadata 里收集仍然存在的 img_path。
+有图片就走 _ask_with_images，把文字片段和图片一起交给 vision_model；
+没有图片就走原来的对话模型。两条路都认「【模型回答】」：模型自己写了这个标记就不附来源，
+否则在答案末尾加上「参考资料：文件名」。
+
+这里不生成说明，也不写入向量库。图片和周围正文的关系已经在 modalities 的说明里。
+命中周围正文但没有命中图片块时，看不到 img_path，因此不会把原图送给视觉模型。
 '''
+import base64
 import json
+import mimetypes
+import os
 import urllib.error
 import urllib.request
 
+from langchain_core.messages import HumanMessage
 from langchain_core.output_parsers import StrOutputParser
 from langchain_core.prompts import PromptTemplate
 
@@ -24,12 +36,56 @@ def _own_answer(answer):#如果答案以【模型回答】开头，则返回答�
     return text[len(_MODEL_MARK):].lstrip(" ：:\n")
 
 
+def _image_paths(docs):
+    """取出命中片段里真实存在的图片路径，按出现顺序去重。"""
+    paths = []
+    for doc in docs:
+        path = (doc.metadata or {}).get("img_path") or ""
+        if path and os.path.isfile(path) and path not in paths:
+            paths.append(path)
+    return paths
+
+
+def _message_text(message):
+    content = message.content
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                parts.append(item.get("text") or "")
+        return "".join(parts).strip()
+    return str(content).strip()
+
+
 def _format_docs(docs):
     parts=[]
     for doc in docs:        #从文档里提取来源和内容
         source=doc.metadata.get("source","未知来源")     
         parts.append(f"来源：{source}\n{doc.page_content}")        # 将文档转换为字符串
     return "\n\n".join(parts)   #返回的文档字符串，每个文档占一行，每行包含来源和内容
+
+_FOLLOWUP_MARKS = ("它", "他", "她", "这个", "那个", "这些", "那些", "上述", "上面", "刚才", "前面", "该图", "这张", "这篇", "继续", "再讲", "再说", "呢")
+
+
+def _compact(text):
+    return "".join((text or "").split())
+
+
+def _needs_history(question):
+    """完整的新问题不拿去改写。只有代词、省略或「呢」才需要上文。"""
+    return any(mark in question for mark in _FOLLOWUP_MARKS)
+
+
+def _previous_user_text(history):
+    for message in reversed(history):
+        if message.get("role") == "user":
+            return message.get("content") or ""
+    return ""
+
 
 def _format_history(history,max_messages=6):
     lines=[]
@@ -111,13 +167,39 @@ class RagService(object):           # 定义RAG服务
         )
 
     def _rewrite(self, question, history):
-        if not history:
+        if not history or not _needs_history(question):
             return question
         rewritten = self.rewrite_chain.invoke({
             "history": _format_history(history),
             "question": question,
         }).strip()
-        return rewritten or question
+        if not rewritten:
+            return question
+        # 模型有时会把上一句原样交回来，当前问题里的词一个都没留下
+        previous = _compact(_previous_user_text(history))
+        rewritten_n = _compact(rewritten)
+        if previous and previous in rewritten_n and _compact(question) not in rewritten_n:
+            return question
+        return rewritten
+
+    def _ask_with_images(self, question, docs, history_text, image_paths):
+        """把文字片段和图片一起交给视觉模型。"""
+        prompt = config.vision_prompt.format(
+            history=history_text,
+            context=_format_docs(docs),
+            question=question,
+        )
+        content = [{"type": "text", "text": prompt}]
+        for path in image_paths:
+            mime = mimetypes.guess_type(path)[0] or "image/png"
+            with open(path, "rb") as image_file:
+                encoded = base64.b64encode(image_file.read()).decode("ascii")
+            content.append({
+                "type": "image_url",
+                "image_url": {"url": f"data:{mime};base64,{encoded}"},
+            })
+        answer = config.vision_model.invoke([HumanMessage(content=content)])
+        return _message_text(answer)
 
     def ask(self, question,history=None):
         history=history or []
@@ -138,9 +220,13 @@ class RagService(object):           # 定义RAG服务
             })
             own_answer = _own_answer(answer)
             return own_answer if own_answer is not None else answer
-        answer = self.chain.invoke(#填好prompt模版，传给模型，模型返回AIMessage类型
-            {"context": _format_docs(docs), "question": question, "history":history_text}
-        )
+        image_paths = _image_paths(docs)
+        if image_paths:
+            answer = self._ask_with_images(question, docs, history_text, image_paths)
+        else:
+            answer = self.chain.invoke(#填好prompt模版，传给模型，模型返回AIMessage类型
+                {"context": _format_docs(docs), "question": question, "history":history_text}
+            )
         own_answer = _own_answer(answer)#如果答案以【模型回答】开头，则返回答案，否则返回None
         if own_answer is not None:
             return own_answer
