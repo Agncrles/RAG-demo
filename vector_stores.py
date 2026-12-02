@@ -1,7 +1,14 @@
 '''
-向量检索与重排序。
-先按相似度从 Chroma 取出候选片段，再交给硅基流动的重排序模型留下最相关的几段。
-分数低于配置门槛的片段直接丢掉，供问答使用。
+向量检索与重排序。只读 Chroma，不解析文件，也不调用视觉模型。
+
+similarity_search 用 embedding_function.embed_query 把问题变成向量，
+按 cosine 从 Chroma 取 retrieve_k 段。返回的是 LangChain Document：
+page_content 是当时嵌入的文字，metadata 原样带上 source、block_type、page_idx、img_path。
+库为空时返回空列表。
+
+rerank 把这些候选的 page_content 交给硅基流动 bge-reranker-v2-m3。
+分数低于 rerank_score_min 的丢掉，其余按分数留下 rerank_k 段。
+get_retriever 把「先召回、再重排」包成一个可调用对象，供 rag.RagService.ask 使用。
 '''
 import json
 import urllib.error
